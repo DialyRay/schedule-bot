@@ -39,10 +39,12 @@ def load_data():
         return {"users": {}}
     try:
         with open(DATA_FILE, "r", encoding="utf-8") as f:
-            return json.load(f)
+            d = json.load(f)
+        if not isinstance(d, dict) or "users" not in d:
+            return {"users": {}}
+        return d
     except Exception:
         return {"users": {}}
-
 def save_data(data):
     os.makedirs(os.path.dirname(DATA_FILE), exist_ok=True)
     with open(DATA_FILE, "w", encoding="utf-8") as f:
