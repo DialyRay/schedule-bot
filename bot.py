@@ -151,10 +151,14 @@ def inline_days(prefix):
 
 # ---------- Отправка ----------
 async def send_user(app, chat_id, text, **kwargs):
-    try:
-        await app.bot.send_message(chat_id=chat_id, text=text, **kwargs)
-    except Exception as e:
-        logging.warning(f"send_user {chat_id}: {e}")
+    import asyncio
+    for attempt in range(3):
+        try:
+            await app.bot.send_message(chat_id=chat_id, text=text, **kwargs)
+            return
+        except Exception as e:
+            logging.warning(f"send_user {chat_id} attempt {attempt+1}: {e}")
+            await asyncio.sleep(5)
 
 # ---------- Напоминания (по UTC-времени, с пересчётом от локального) ----------
 def schedule_once_utc(app, chat_id, dt_utc, title):
