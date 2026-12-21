@@ -1,5 +1,6 @@
 import json
 import os
+import asyncio
 import logging
 from datetime import datetime, timedelta, timezone
 
@@ -43,10 +44,6 @@ def parse_tz(s):
 def user_now(user):
     tz_off = user.get("tz", 0) or 0
     return datetime.now(timezone.utc) + timedelta(hours=tz_off)
-
-def to_local(user, dt_utc_naive):
-    """dt_utc_naive — naive datetime, считаем его в UTC"""
-    return dt_utc_naive + timedelta(hours=user.get("tz", 0) or 0)
 
 # ---------- Хранилище ----------
 def default_user():
@@ -149,9 +146,8 @@ def inline_days(prefix):
             InlineKeyboardButton("Завтра", callback_data=f"{prefix}:tomorrow")]
     return InlineKeyboardMarkup([row1, row2, row3])
 
-# ---------- Отправка ----------
+# ---------- Отправка с ретраями ----------
 async def send_user(app, chat_id, text, **kwargs):
-    import asyncio
     for attempt in range(3):
         try:
             await app.bot.send_message(chat_id=chat_id, text=text, **kwargs)
@@ -160,12 +156,13 @@ async def send_user(app, chat_id, text, **kwargs):
             logging.warning(f"send_user {chat_id} attempt {attempt+1}: {e}")
             await asyncio.sleep(5)
 
-# ---------- Напоминания (по UTC-времени, с пересчётом от локального) ----------
+# ---------- Напоминания ----------
 def schedule_once_utc(app, chat_id, dt_utc, title):
-    if dt_utc <= datetime.now(timezone.utc).replace(tzinfo=None):
+    now_utc = datetime.now(timezone.utc).replace(tzinfo=None)
+    if dt_utc <= now_utc:
         return
     before = dt_utc - timedelta(hours=1)
-    if before > datetime.now(timezone.utc).replace(tzinfo=None):
+    if before > now_utc:
         scheduler.add_job(
             send_user, "date", run_date=before,
             args=[app, chat_id, f"Через час: {title} — не забудь!"],
@@ -179,7 +176,6 @@ def schedule_once_utc(app, chat_id, dt_utc, title):
     )
 
 def schedule_everyday_utc(app, chat_id, days, time_local, title, tz_off):
-    # локальное время -> UTC: вычитаем tz_off
     h, m = map(int, time_local.split(":"))
     local_dt = datetime(2000, 1, 1, h, m)
     utc_dt = local_dt - timedelta(hours=tz_off)
@@ -197,7 +193,20 @@ def schedule_everyday_utc(app, chat_id, days, time_local, title, tz_off):
         id=f"ev_{chat_id}_{dow}_{time_local}_now", replace_existing=True
     )
 
-# ---------- Утренний вопрос / сброс (по локальному времени пользователя) ----------
+# ---------- Планирование сегодняшних дел ----------
+def plan_today_tasks(app, chat_id, user, tasks):
+    now = user_now(user)
+    tz = user.get("tz", 0) or 0
+    for t in tasks:
+        try:
+            h, m = map(int, t["time"].split(":"))
+            local_dt = now.replace(hour=h, minute=m, second=0, microsecond=0)
+            utc_dt = local_dt - timedelta(hours=tz)
+            schedule_once_utc(app, chat_id, utc_dt, t["title"])
+        except Exception as e:
+            logging.warning(f"plan_today_tasks: {e}")
+
+# ---------- Циклы по локальному времени ----------
 async def morning_ask_loop(app):
     data = load_data()
     for uid, user in data["users"].items():
@@ -232,16 +241,12 @@ async def dates_check_loop(app):
         if now.hour == 0 and now.minute < 5:
             today = now.date()
             for it in user.get("dates", []):
-                # ближайшая дата
                 try:
                     target = datetime(today.year, it["month"], it["day"]).date()
+                    if target < today:
+                        target = datetime(today.year + 1, it["month"], it["day"]).date()
                 except ValueError:
                     continue
-                if target < today:
-                    try:
-                        target = datetime(today.year + 1, it["month"], it["day"]).date()
-                    except ValueError:
-                        continue
                 diff = (target - today).days
                 if diff in (10, 5, 3, 1, 0):
                     if diff == 0:
@@ -259,7 +264,7 @@ def check_overlap(lessons, start, end):
             return l
     return None
 
-# ---------- Сборка текстов ----------
+# ---------- Тексты ----------
 def build_today_text(user):
     now = user_now(user)
     idx = now.weekday()
@@ -304,7 +309,7 @@ def build_tomorrow_text(user):
             tasks.append({"time": ev["time"], "title": ev["title"], "bold": True})
     for r in user.get("remind_once", []):
         try:
-            dt = datetime.strptime(r["datetime"], "%Y-%m-%d %H:%M")
+            dt = datetime.strptime(r["datetime_local"], "%Y-%m-%d %H:%M")
             if dt.date() == tomorrow.date():
                 tasks.append({"time": dt.strftime("%H:%M"), "title": r["title"]})
         except Exception:
@@ -388,7 +393,6 @@ async def cmd_study(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     args = text.split(maxsplit=3)
     if len(args) == 1:
-        # показать расписание
         await cmd_study_view(update, context)
         return
     if len(args) < 4:
@@ -508,13 +512,13 @@ async def cmd_remind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     user = get_user(chat_id)
     args = text.split(maxsplit=3)
     if len(args) == 1:
-        items = sorted(user.get("remind_once", []), key=lambda x: x["datetime"])
+        items = sorted(user.get("remind_once", []), key=lambda x: x["datetime_local"])
         if not items:
             await update.message.reply_text("Разовых напоминаний нет.")
             return
         lines = ["⏰ Разовые напоминания:"]
         for r in items:
-            lines.append(f"• {r['datetime']} — {r['title']}")
+            lines.append(f"• {r.get('datetime_local', r['datetime'])} — {r['title']}")
         await update.message.reply_text("\n".join(lines))
         return
     if len(args) < 4:
@@ -565,6 +569,7 @@ async def cmd_remind_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     user.setdefault("today_tasks", []).append({"time": hm, "title": title})
     save_user(chat_id, user)
+    plan_today_tasks(context.application, chat_id, user, [{"time": hm, "title": title}])
     await update.message.reply_text(f"✅ Записал на сегодня: {hm} — {title}")
 
 async def cmd_everyday(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -695,14 +700,11 @@ async def handle_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if state == "tz_set":
         tz = parse_tz(text)
         if tz is None:
-            await update.message.reply_text(
-                "Не понял часовой пояс. Введи, например: UTC+3 или МСК"
-            )
+            await update.message.reply_text("Не понял часовой пояс. Введи, например: UTC+3 или МСК")
             return
         user["tz"] = tz
         user["awaiting"] = None
         save_user(chat_id, user)
-        # Перепланируем всё с новым tz
         replan_all(context.application, chat_id, user)
         await update.message.reply_text(
             f"✅ Часовой пояс установлен: UTC{'+' if tz >= 0 else ''}{tz}\n\n"
@@ -728,6 +730,7 @@ async def handle_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user["today_tasks"] = tasks
         user["awaiting"] = None
         save_user(chat_id, user)
+        plan_today_tasks(context.application, chat_id, user, tasks)
         msg = "✅ Записал дела на сегодня:\n"
         for t in tasks:
             msg += f"• {t['time']} — {t['title']}\n"
@@ -819,6 +822,7 @@ async def handle_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         user.setdefault("today_tasks", []).append({"time": hm, "title": title})
         user["awaiting"] = None
         save_user(chat_id, user)
+        plan_today_tasks(context.application, chat_id, user, [{"time": hm, "title": title}])
         await update.message.reply_text(f"✅ На сегодня: {hm} — {title}")
         return
 
@@ -891,6 +895,7 @@ async def handle_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if tasks:
         user["today_tasks"] = tasks
         save_user(chat_id, user)
+        plan_today_tasks(context.application, chat_id, user, tasks)
         msg = "✅ Записал дела на сегодня:\n"
         for t in tasks:
             msg += f"• {t['time']} — {t['title']}\n"
@@ -1078,7 +1083,7 @@ async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await on_button(update, context); return
     await handle_input(update, context)
 
-# ---------- Перепланировка при смене tz ----------
+# ---------- Перепланировка ----------
 def replan_all(app, chat_id, user):
     tz = user.get("tz", 0) or 0
     for e in user.get("everyday", []):
@@ -1089,6 +1094,7 @@ def replan_all(app, chat_id, user):
             schedule_once_utc(app, chat_id, dt, r["title"])
         except Exception:
             pass
+    plan_today_tasks(app, chat_id, user, user.get("today_tasks", []))
 
 # ---------- Старт ----------
 async def on_startup(app: Application):
@@ -1107,8 +1113,8 @@ async def on_startup(app: Application):
                     schedule_once_utc(app, uid, dt, r["title"])
             except Exception:
                 pass
+        plan_today_tasks(app, uid, user, user.get("today_tasks", []))
 
-    # Универсальные циклы каждую минуту (проверяют локальное время пользователей)
     scheduler.add_job(morning_ask_loop, CronTrigger(minute="*"), args=[app], id="morning_loop", replace_existing=True)
     scheduler.add_job(midnight_reset_loop, CronTrigger(minute="*"), args=[app], id="midnight_loop", replace_existing=True)
     scheduler.add_job(dates_check_loop, CronTrigger(minute="*"), args=[app], id="dates_loop", replace_existing=True)
