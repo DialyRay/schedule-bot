@@ -9,7 +9,7 @@ from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
 BOT_TOKEN = "9297585458:AAEQKFH1AyOnyDoM5r144BP7aaZwpCfHqr0"
-DATA_FILE = "schedule.json"
+DATA_FILE = "/data/schedule.json"
 
 logging.basicConfig(level=logging.WARNING)
 scheduler = AsyncIOScheduler()
