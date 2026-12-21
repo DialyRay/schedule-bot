@@ -1,7 +1,7 @@
 import json
 import os
 import logging
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 from telegram import Update, InlineKeyboardButton, InlineKeyboardMarkup, ReplyKeyboardMarkup, KeyboardButton
 from telegram.ext import (
@@ -15,22 +15,49 @@ BOT_TOKEN = "9297585458:AAEQKFH1AyOnyDoM5r144BP7aaZwpCfHqr0"
 DATA_FILE = "/data/schedule.json"
 
 logging.basicConfig(level=logging.WARNING)
-scheduler = AsyncIOScheduler()
+scheduler = AsyncIOScheduler(timezone="UTC")
 
 DAYS_RU = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
 DAYS_SHORT = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 DAY_MAP = {"пн": 0, "вт": 1, "ср": 2, "чт": 3, "пт": 4, "сб": 5, "вс": 6}
 
+# ---------- Часовые пояса ----------
+def parse_tz(s):
+    s = s.upper().replace(" ", "")
+    if s in ("МСК", "MSK", "МОСКВА"):
+        return 3
+    if s in ("UTC", "GMT"):
+        return 0
+    for sign in ("+", "-"):
+        if s.startswith(f"UTC{sign}") or s.startswith(f"GMT{sign}") or s.startswith(sign):
+            try:
+                val = int(s.replace("UTC", "").replace("GMT", "").replace("+", ""))
+                if sign == "-":
+                    val = -val
+                if -12 <= val <= 14:
+                    return val
+            except ValueError:
+                pass
+    return None
+
+def user_now(user):
+    tz_off = user.get("tz", 0) or 0
+    return datetime.now(timezone.utc) + timedelta(hours=tz_off)
+
+def to_local(user, dt_utc_naive):
+    """dt_utc_naive — naive datetime, считаем его в UTC"""
+    return dt_utc_naive + timedelta(hours=user.get("tz", 0) or 0)
+
 # ---------- Хранилище ----------
 def default_user():
     return {
+        "tz": None,
         "study": {},
         "remind_once": [],
         "everyday": [],
         "today_tasks": [],
         "dates": [],
         "awaiting": None,
-        "tmp": {}
     }
 
 def load_data():
@@ -66,7 +93,7 @@ def save_user(chat_id, user):
 # ---------- Парсеры ----------
 def parse_days(s):
     s = s.lower().strip()
-    if s in ("ежедневно", "каждый", "all", "всё"):
+    if s in ("ежедневно", "каждый", "all", "всё", "каждый день"):
         return list(range(7))
     result = []
     for part in s.split(","):
@@ -101,21 +128,6 @@ def parse_time_hm(s):
                     pass
     return None
 
-def next_future_date(d, m):
-    now = datetime.now()
-    year = now.year
-    try:
-        target = datetime(year, m, d)
-    except ValueError:
-        return None
-    if target.date() < now.date():
-        year += 1
-        try:
-            target = datetime(year, m, d)
-        except ValueError:
-            return None
-    return target
-
 # ---------- Клавиатуры ----------
 def main_menu():
     kb = [
@@ -144,45 +156,51 @@ async def send_user(app, chat_id, text, **kwargs):
     except Exception as e:
         logging.warning(f"send_user {chat_id}: {e}")
 
-# ---------- Напоминания ----------
-def schedule_once(app, chat_id, dt, title):
-    if dt <= datetime.now():
+# ---------- Напоминания (по UTC-времени, с пересчётом от локального) ----------
+def schedule_once_utc(app, chat_id, dt_utc, title):
+    if dt_utc <= datetime.now(timezone.utc).replace(tzinfo=None):
         return
-    before = dt - timedelta(hours=1)
-    if before > datetime.now():
+    before = dt_utc - timedelta(hours=1)
+    if before > datetime.now(timezone.utc).replace(tzinfo=None):
         scheduler.add_job(
             send_user, "date", run_date=before,
             args=[app, chat_id, f"Через час: {title} — не забудь!"],
-            id=f"rem_{chat_id}_{dt.timestamp()}_before", replace_existing=True
+            id=f"rem_{chat_id}_{dt_utc.timestamp()}_before", replace_existing=True
         )
     scheduler.add_job(
-        send_user, "date", run_date=dt,
+        send_user, "date", run_date=dt_utc,
         args=[app, chat_id, f"*Пора: \"{title}\"*"],
         kwargs={"parse_mode": "Markdown"},
-        id=f"rem_{chat_id}_{dt.timestamp()}_now", replace_existing=True
+        id=f"rem_{chat_id}_{dt_utc.timestamp()}_now", replace_existing=True
     )
 
-def schedule_everyday(app, chat_id, days, time_s, title):
-    h, m = map(int, time_s.split(":"))
+def schedule_everyday_utc(app, chat_id, days, time_local, title, tz_off):
+    # локальное время -> UTC: вычитаем tz_off
+    h, m = map(int, time_local.split(":"))
+    local_dt = datetime(2000, 1, 1, h, m)
+    utc_dt = local_dt - timedelta(hours=tz_off)
     dow = ",".join(str(d) for d in days)
-    before = (datetime(2000, 1, 1, h, m) - timedelta(hours=1)).time()
+    before = (utc_dt - timedelta(hours=1)).time()
     scheduler.add_job(
-        send_user, CronTrigger(day_of_week=dow, hour=before.hour, minute=before.minute),
+        send_user, CronTrigger(day_of_week=dow, hour=before.hour, minute=before.minute, timezone="UTC"),
         args=[app, chat_id, f"Через час: {title} — не забудь!"],
-        id=f"ev_{chat_id}_{dow}_{time_s}_before", replace_existing=True
+        id=f"ev_{chat_id}_{dow}_{time_local}_before", replace_existing=True
     )
     scheduler.add_job(
-        send_user, CronTrigger(day_of_week=dow, hour=h, minute=m),
+        send_user, CronTrigger(day_of_week=dow, hour=utc_dt.hour, minute=utc_dt.minute, timezone="UTC"),
         args=[app, chat_id, f"*Пора: \"{title}\"*"],
         kwargs={"parse_mode": "Markdown"},
-        id=f"ev_{chat_id}_{dow}_{time_s}_now", replace_existing=True
+        id=f"ev_{chat_id}_{dow}_{time_local}_now", replace_existing=True
     )
 
-# ---------- Утренний вопрос / сброс ----------
-async def ask_today(app):
+# ---------- Утренний вопрос / сброс (по локальному времени пользователя) ----------
+async def morning_ask_loop(app):
     data = load_data()
     for uid, user in data["users"].items():
-        try:
+        if not user.get("tz"):
+            continue
+        now = user_now(user)
+        if now.hour == 8 and now.minute < 5:
             user["awaiting"] = "morning_tasks"
             save_user(uid, user)
             await send_user(app, uid,
@@ -190,25 +208,56 @@ async def ask_today(app):
                 "Напиши дела в формате:\n14:00 Встреча\n16:30 Домашка\n"
                 "по одному в строке.\n\nИли /skip — пропустить."
             )
-        except Exception as e:
-            logging.warning(f"ask_today {uid}: {e}")
 
-async def reset_today(app):
+async def midnight_reset_loop(app):
     data = load_data()
     for uid, user in data["users"].items():
-        user["today_tasks"] = []
-        user["awaiting"] = None
-        save_user(uid, user)
+        if not user.get("tz"):
+            continue
+        now = user_now(user)
+        if now.hour == 0 and now.minute < 5:
+            user["today_tasks"] = []
+            save_user(uid, user)
 
-# ---------- Тексты ----------
+async def dates_check_loop(app):
+    data = load_data()
+    for uid, user in data["users"].items():
+        if not user.get("tz"):
+            continue
+        now = user_now(user)
+        if now.hour == 0 and now.minute < 5:
+            today = now.date()
+            for it in user.get("dates", []):
+                # ближайшая дата
+                try:
+                    target = datetime(today.year, it["month"], it["day"]).date()
+                except ValueError:
+                    continue
+                if target < today:
+                    try:
+                        target = datetime(today.year + 1, it["month"], it["day"]).date()
+                    except ValueError:
+                        continue
+                diff = (target - today).days
+                if diff in (10, 5, 3, 1, 0):
+                    if diff == 0:
+                        text = f"Сегодня: {it['title']} ({it['day']:02d}.{it['month']:02d}) — не забудь!"
+                    elif diff == 1:
+                        text = f"Завтра: {it['title']} ({it['day']:02d}.{it['month']:02d}) — не забудь!"
+                    else:
+                        text = f"Через {diff} дней: {it['title']} ({it['day']:02d}.{it['month']:02d}) — не забудь!"
+                    await send_user(app, uid, text)
+
+# ---------- Проверка пересечений ----------
 def check_overlap(lessons, start, end):
     for l in lessons:
         if not (end <= l["start"] or start >= l["end"]):
             return l
     return None
 
+# ---------- Сборка текстов ----------
 def build_today_text(user):
-    now = datetime.now()
+    now = user_now(user)
     idx = now.weekday()
     lines = [f"📅 {DAYS_RU[idx]}, {now.strftime('%d.%m')}\n"]
     lessons = user.get("study", {}).get(str(idx), [])
@@ -234,7 +283,7 @@ def build_today_text(user):
     return "\n".join(lines)
 
 def build_tomorrow_text(user):
-    now = datetime.now()
+    now = user_now(user)
     tomorrow = now + timedelta(days=1)
     idx = tomorrow.weekday()
     lines = [f"📅 {DAYS_RU[idx]}, {tomorrow.strftime('%d.%m')}\n"]
@@ -291,7 +340,7 @@ def build_week_text(user):
     return "\n".join(lines)
 
 def build_lesson_text(user):
-    now = datetime.now()
+    now = user_now(user)
     idx = now.weekday()
     cur = now.strftime("%H:%M")
     lessons = sorted(user.get("study", {}).get(str(idx), []), key=lambda x: x["start"])
@@ -313,18 +362,31 @@ def build_lesson_text(user):
 
 # ---------- Команды ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    get_user(update.effective_chat.id)
+    chat_id = update.effective_chat.id
+    user = get_user(chat_id)
+    if not user.get("tz"):
+        user["awaiting"] = "tz_set"
+        save_user(chat_id, user)
+        await update.message.reply_text(
+            "👋 Привет! Я помогу с расписанием, напоминаниями и важными датами.\n\n"
+            "🌍 Для начала укажи свой часовой пояс.\n"
+            "Например: UTC+3 или МСК (для Москвы), UTC+5, UTC-2."
+        )
+        return
     await update.message.reply_text(
-        "👋 Привет! Я помогу с расписанием, напоминаниями и важными датами.\n\n"
-        "Выбери раздел в меню ниже 👇",
+        "👋 Привет! Выбери раздел в меню ниже 👇",
         reply_markup=main_menu()
     )
 
 async def cmd_study(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.strip()
     chat_id = update.effective_chat.id
     user = get_user(chat_id)
+    text = update.message.text.strip()
     args = text.split(maxsplit=3)
+    if len(args) == 1:
+        # показать расписание
+        await cmd_study_view(update, context)
+        return
     if len(args) < 4:
         await update.message.reply_text("Формат: /study пн 08:30-09:10 Математика")
         return
@@ -382,9 +444,9 @@ async def cmd_clear_study(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     day_s = args[1].strip().lower()
     if day_s == "сегодня":
-        idx = datetime.now().weekday()
+        idx = user_now(user).weekday()
     elif day_s == "завтра":
-        idx = (datetime.now() + timedelta(days=1)).weekday()
+        idx = (user_now(user) + timedelta(days=1)).weekday()
     else:
         days = parse_days(day_s)
         if not days:
@@ -405,9 +467,9 @@ async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     day_s = args[1].strip().lower()
     if day_s == "сегодня":
-        idx = datetime.now().weekday()
+        idx = user_now(user).weekday()
     elif day_s == "завтра":
-        idx = (datetime.now() + timedelta(days=1)).weekday()
+        idx = (user_now(user) + timedelta(days=1)).weekday()
     else:
         days = parse_days(day_s)
         if not days:
@@ -421,23 +483,19 @@ async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"🗑 {DAYS_RU[idx]} — дела/напоминания очищены.")
 
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    user = get_user(chat_id)
+    user = get_user(update.effective_chat.id)
     await update.message.reply_text(build_today_text(user))
 
 async def cmd_tomorrow(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    user = get_user(chat_id)
+    user = get_user(update.effective_chat.id)
     await update.message.reply_text(build_tomorrow_text(user))
 
 async def cmd_week(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    user = get_user(chat_id)
+    user = get_user(update.effective_chat.id)
     await update.message.reply_text(build_week_text(user))
 
 async def cmd_lesson(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    chat_id = update.effective_chat.id
-    user = get_user(chat_id)
+    user = get_user(update.effective_chat.id)
     await update.message.reply_text(build_lesson_text(user))
 
 async def cmd_remind(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -461,22 +519,32 @@ async def cmd_remind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     _, date_s, time_s, title = args
     dm = parse_date_dmy(date_s)
     if not dm:
-        await update.message.reply_text("Неверная дата. Формат: 23.12 (точка/слеш/дефис)")
+        await update.message.reply_text("Неверная дата. Формат: 23.12")
         return
     hm = parse_time_hm(time_s)
     if not hm:
         await update.message.reply_text("Неверное время. Формат: 13:00")
         return
-    target = next_future_date(*dm)
-    if not target:
+    now = user_now(user)
+    year = now.year
+    try:
+        target = datetime(year, dm[1], dm[0])
+        if target.date() < now.date():
+            target = datetime(year + 1, dm[1], dm[0])
+    except ValueError:
         await update.message.reply_text("Неверная дата.")
         return
     h, m = map(int, hm.split(":"))
-    dt = target.replace(hour=h, minute=m, second=0, microsecond=0)
-    user.setdefault("remind_once", []).append({"datetime": dt.strftime("%Y-%m-%d %H:%M"), "title": title})
+    local_dt = target.replace(hour=h, minute=m, second=0, microsecond=0)
+    utc_dt = local_dt - timedelta(hours=user.get("tz", 0) or 0)
+    user.setdefault("remind_once", []).append({
+        "datetime_local": local_dt.strftime("%Y-%m-%d %H:%M"),
+        "datetime": utc_dt.strftime("%Y-%m-%d %H:%M"),
+        "title": title
+    })
     save_user(chat_id, user)
-    schedule_once(context.application, chat_id, dt, title)
-    await update.message.reply_text(f"✅ Напомню {dt.strftime('%d.%m.%Y %H:%M')} — {title}")
+    schedule_once_utc(context.application, chat_id, utc_dt, title)
+    await update.message.reply_text(f"✅ Напомню {local_dt.strftime('%d.%m.%Y %H:%M')} — {title}")
 
 async def cmd_remind_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
@@ -525,7 +593,7 @@ async def cmd_everyday(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
     user.setdefault("everyday", []).append({"days": days, "time": hm, "title": title})
     save_user(chat_id, user)
-    schedule_everyday(context.application, chat_id, days, hm, title)
+    schedule_everyday_utc(context.application, chat_id, days, hm, title, user.get("tz", 0) or 0)
     ds = ", ".join(DAYS_SHORT[d] for d in days)
     await update.message.reply_text(f"✅ Постоянно: {ds} {hm} — {title}")
 
@@ -539,13 +607,17 @@ async def cmd_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not items:
             await update.message.reply_text("Сохранённых дат нет.")
             return
-        now = datetime.now()
+        now = user_now(user)
         enriched = []
         for it in items:
-            target = next_future_date(it["day"], it["month"])
-            if target:
-                diff = (target.date() - now.date()).days
+            try:
+                target = datetime(now.year, it["month"], it["day"]).date()
+                if target < now.date():
+                    target = datetime(now.year + 1, it["month"], it["day"]).date()
+                diff = (target - now.date()).days
                 enriched.append((diff, it))
+            except ValueError:
+                pass
         enriched.sort(key=lambda x: x[0])
         lines = ["🎂 Ближайшие даты:"]
         for diff, it in enriched[:10]:
@@ -609,17 +681,35 @@ async def cmd_skip(update: Update, context: ContextTypes.DEFAULT_TYPE):
     save_user(chat_id, user)
     await update.message.reply_text("Ок, пропустил.")
 
-# ---------- Единый обработчик ввода (одной строкой) ----------
+# ---------- Ввод одной строкой ----------
 async def handle_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     chat_id = update.effective_chat.id
     user = get_user(chat_id)
     text = update.message.text.strip()
     state = user.get("awaiting")
 
+    if state == "tz_set":
+        tz = parse_tz(text)
+        if tz is None:
+            await update.message.reply_text(
+                "Не понял часовой пояс. Введи, например: UTC+3 или МСК"
+            )
+            return
+        user["tz"] = tz
+        user["awaiting"] = None
+        save_user(chat_id, user)
+        # Перепланируем всё с новым tz
+        replan_all(context.application, chat_id, user)
+        await update.message.reply_text(
+            f"✅ Часовой пояс установлен: UTC{'+' if tz >= 0 else ''}{tz}\n\n"
+            "Выбери раздел в меню ниже 👇",
+            reply_markup=main_menu()
+        )
+        return
+
     if state == "morning_tasks":
         lines = [l.strip() for l in text.splitlines() if l.strip()]
-        tasks = []
-        bad = []
+        tasks, bad = [], []
         for line in lines:
             parts = line.split(" ", 1)
             if len(parts) < 2:
@@ -689,14 +779,27 @@ async def handle_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if not dm or not hm:
             await update.message.reply_text("Неверная дата/время. Формат: 23.12 13:00 репетитор")
             return
-        target = next_future_date(*dm)
+        now = user_now(user)
+        year = now.year
+        try:
+            target = datetime(year, dm[1], dm[0])
+            if target.date() < now.date():
+                target = datetime(year + 1, dm[1], dm[0])
+        except ValueError:
+            await update.message.reply_text("Неверная дата.")
+            return
         h, m = map(int, hm.split(":"))
-        dt = target.replace(hour=h, minute=m, second=0, microsecond=0)
-        user.setdefault("remind_once", []).append({"datetime": dt.strftime("%Y-%m-%d %H:%M"), "title": title})
+        local_dt = target.replace(hour=h, minute=m, second=0, microsecond=0)
+        utc_dt = local_dt - timedelta(hours=user.get("tz", 0) or 0)
+        user.setdefault("remind_once", []).append({
+            "datetime_local": local_dt.strftime("%Y-%m-%d %H:%M"),
+            "datetime": utc_dt.strftime("%Y-%m-%d %H:%M"),
+            "title": title
+        })
         user["awaiting"] = None
         save_user(chat_id, user)
-        schedule_once(context.application, chat_id, dt, title)
-        await update.message.reply_text(f"✅ Напомню {dt.strftime('%d.%m.%Y %H:%M')} — {title}")
+        schedule_once_utc(context.application, chat_id, utc_dt, title)
+        await update.message.reply_text(f"✅ Напомню {local_dt.strftime('%d.%m.%Y %H:%M')} — {title}")
         return
 
     if state == "rem_today":
@@ -718,18 +821,18 @@ async def handle_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if state == "rem_every":
         args = text.split(maxsplit=2)
         if len(args) < 3:
-            await update.message.reply_text("Формат: пн 17:00 собака (или ежедневно 20:00 кухня)")
+            await update.message.reply_text("Формат: пн 17:00 собака")
             return
         day_s, time_s, title = args
         days = parse_days(day_s)
         hm = parse_time_hm(time_s)
         if not days or not hm:
-            await update.message.reply_text("Неверный день/время.")
+            await update.message.reply_text("Неверный день или время. Формат: пн 17:00 собака")
             return
         user.setdefault("everyday", []).append({"days": days, "time": hm, "title": title})
         user["awaiting"] = None
         save_user(chat_id, user)
-        schedule_everyday(context.application, chat_id, days, hm, title)
+        schedule_everyday_utc(context.application, chat_id, days, hm, title, user.get("tz", 0) or 0)
         ds = ", ".join(DAYS_SHORT[d] for d in days)
         await update.message.reply_text(f"✅ Постоянно: {ds} {hm} — {title}")
         return
@@ -737,12 +840,12 @@ async def handle_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if state == "date_add":
         args = text.split(maxsplit=1)
         if len(args) < 2:
-            await update.message.reply_text("Формат: 23.12 ДР Вани")
+            await update.message.reply_text("Формат: 01.01 Новый год")
             return
         date_s, title = args
         dm = parse_date_dmy(date_s)
         if not dm:
-            await update.message.reply_text("Неверная дата. Формат: 23.12 ДР Вани")
+            await update.message.reply_text("Неверная дата. Формат: 01.01 Новый год")
             return
         user.setdefault("dates", []).append({"day": dm[0], "month": dm[1], "title": title})
         user["awaiting"] = None
@@ -753,7 +856,7 @@ async def handle_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if state == "date_del":
         dm = parse_date_dmy(text)
         if not dm:
-            await update.message.reply_text("Неверная дата. Формат: 23.12")
+            await update.message.reply_text("Неверная дата. Формат: 01.01")
             return
         matches = [i for i, it in enumerate(user.get("dates", [])) if it["day"] == dm[0] and it["month"] == dm[1]]
         if not matches:
@@ -772,7 +875,7 @@ async def handle_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                         reply_markup=InlineKeyboardMarkup(kb))
         return
 
-    # если просто текст вне состояния — попробуем принять как список дел на сегодня
+    # просто список дел на сегодня
     lines = [l.strip() for l in text.splitlines() if l.strip()]
     tasks = []
     for line in lines:
@@ -861,10 +964,13 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "study:add":
         user["awaiting"] = "study_add"; save_user(chat_id, user)
-        await query.edit_message_text("Введи одной строкой:\nпн 08:30-09:10 Математика"); return
+        await query.edit_message_text(
+            "📚 Введите день, время и название урока.\n"
+            "Например: пн 08:30-09:10 Математика"
+        ); return
 
     if data == "study:show":
-        await query.edit_message_text("Отправь /study — покажу расписание."); return
+        await cmd_study_view(update, context); return
 
     if data == "study:clear":
         user["awaiting"] = None; save_user(chat_id, user)
@@ -872,15 +978,24 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "rem:once":
         user["awaiting"] = "rem_once"; save_user(chat_id, user)
-        await query.edit_message_text("Введи одной строкой:\n23.12 13:00 репетитор"); return
+        await query.edit_message_text(
+            "⏰ Введите дату, время и текст напоминания.\n"
+            "Например: 23.12 13:00 репетитор"
+        ); return
 
     if data == "rem:today":
         user["awaiting"] = "rem_today"; save_user(chat_id, user)
-        await query.edit_message_text("Введи одной строкой:\n13:00 репетитор"); return
+        await query.edit_message_text(
+            "⏰ Введите время и текст напоминания.\n"
+            "Например: 13:00 репетитор"
+        ); return
 
     if data == "rem:every":
         user["awaiting"] = "rem_every"; save_user(chat_id, user)
-        await query.edit_message_text("Введи одной строкой:\nпн 17:00 собака\nили ежедневно 20:00 кухня"); return
+        await query.edit_message_text(
+            "🔁 Введите дни, время и текст напоминания.\n"
+            "Например: пн 17:00 собака"
+        ); return
 
     if data == "rem:list":
         items = user.get("remind_once", [])
@@ -889,25 +1004,32 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         else:
             lines = ["⏰ Разовые:"]
             for r in items:
-                lines.append(f"• {r['datetime']} — {r['title']}")
+                lines.append(f"• {r.get('datetime_local', r['datetime'])} — {r['title']}")
             await query.edit_message_text("\n".join(lines))
         return
 
     if data == "date:add":
         user["awaiting"] = "date_add"; save_user(chat_id, user)
-        await query.edit_message_text("Введи одной строкой:\n23.12 ДР Вани"); return
+        await query.edit_message_text(
+            "🎂 Введите дату и событие.\n"
+            "Например: 01.01 Новый год"
+        ); return
 
     if data == "date:near":
         items = user.get("dates", [])
         if not items:
             await query.edit_message_text("Сохранённых дат нет."); return
-        now = datetime.now()
+        now = user_now(user)
         enriched = []
         for it in items:
-            target = next_future_date(it["day"], it["month"])
-            if target:
-                diff = (target.date() - now.date()).days
+            try:
+                target = datetime(now.year, it["month"], it["day"]).date()
+                if target < now.date():
+                    target = datetime(now.year + 1, it["month"], it["day"]).date()
+                diff = (target - now.date()).days
                 enriched.append((diff, it))
+            except ValueError:
+                pass
         enriched.sort(key=lambda x: x[0])
         lines = ["🎂 Ближайшие даты:"]
         for diff, it in enriched[:10]:
@@ -925,7 +1047,10 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data == "date:del":
         user["awaiting"] = "date_del"; save_user(chat_id, user)
-        await query.edit_message_text("Введи дату для удаления:\n23.12"); return
+        await query.edit_message_text(
+            "🗑 Введите дату для удаления.\n"
+            "Например: 01.01"
+        ); return
 
     if data.startswith("deldate:"):
         idx = int(data.split(":")[1])
@@ -937,53 +1062,52 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     if data.startswith("clearstudy:"):
         val = data.split(":")[1]
-        if val == "today": day = datetime.now().weekday()
-        elif val == "tomorrow": day = (datetime.now() + timedelta(days=1)).weekday()
+        if val == "today": day = user_now(user).weekday()
+        elif val == "tomorrow": day = (user_now(user) + timedelta(days=1)).weekday()
         else: day = int(val)
         user["study"].pop(str(day), None); save_user(chat_id, user)
         await query.edit_message_text(f"🗑 {DAYS_RU[day]} — уроки очищены."); return
 
-# ---------- Диспетчер текста ----------
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     if text in ("🔔 Сейчас", "📅 Расписание", "📚 Учёба", "⏰ Напоминания", "🎂 Даты"):
         await on_button(update, context); return
     await handle_input(update, context)
 
-# ---------- Проверка дат в 00:00 ----------
-async def check_dates(app):
-    data = load_data()
-    now = datetime.now().date()
-    for uid, user in data["users"].items():
-        for it in user.get("dates", []):
-            target = next_future_date(it["day"], it["month"])
-            if not target: continue
-            diff = (target.date() - now).days
-            if diff in (10, 5, 3, 1, 0):
-                if diff == 0:
-                    text = f"Сегодня: {it['title']} ({it['day']:02d}.{it['month']:02d}) — не забудь!"
-                elif diff == 1:
-                    text = f"Завтра: {it['title']} ({it['day']:02d}.{it['month']:02d}) — не забудь!"
-                else:
-                    text = f"Через {diff} дней: {it['title']} ({it['day']:02d}.{it['month']:02d}) — не забудь!"
-                await send_user(app, uid, text)
+# ---------- Перепланировка при смене tz ----------
+def replan_all(app, chat_id, user):
+    tz = user.get("tz", 0) or 0
+    for e in user.get("everyday", []):
+        schedule_everyday_utc(app, chat_id, e["days"], e["time"], e["title"], tz)
+    for r in user.get("remind_once", []):
+        try:
+            dt = datetime.strptime(r["datetime"], "%Y-%m-%d %H:%M")
+            schedule_once_utc(app, chat_id, dt, r["title"])
+        except Exception:
+            pass
 
 # ---------- Старт ----------
 async def on_startup(app: Application):
     scheduler.start()
     data = load_data()
     for uid, user in data["users"].items():
+        if not user.get("tz"):
+            continue
+        tz = user["tz"]
+        for e in user.get("everyday", []):
+            schedule_everyday_utc(app, uid, e["days"], e["time"], e["title"], tz)
         for r in user.get("remind_once", []):
             try:
                 dt = datetime.strptime(r["datetime"], "%Y-%m-%d %H:%M")
-                if dt > datetime.now():
-                    schedule_once(app, uid, dt, r["title"])
-            except Exception: pass
-        for e in user.get("everyday", []):
-            schedule_everyday(app, uid, e["days"], e["time"], e["title"])
-    scheduler.add_job(ask_today, CronTrigger(hour=8, minute=0), args=[app], id="morning_ask", replace_existing=True)
-    scheduler.add_job(reset_today, CronTrigger(hour=0, minute=0), args=[app], id="midnight_reset", replace_existing=True)
-    scheduler.add_job(check_dates, CronTrigger(hour=0, minute=0), args=[app], id="dates_check", replace_existing=True)
+                if dt > datetime.now(timezone.utc).replace(tzinfo=None):
+                    schedule_once_utc(app, uid, dt, r["title"])
+            except Exception:
+                pass
+
+    # Универсальные циклы каждую минуту (проверяют локальное время пользователей)
+    scheduler.add_job(morning_ask_loop, CronTrigger(minute="*"), args=[app], id="morning_loop", replace_existing=True)
+    scheduler.add_job(midnight_reset_loop, CronTrigger(minute="*"), args=[app], id="midnight_loop", replace_existing=True)
+    scheduler.add_job(dates_check_loop, CronTrigger(minute="*"), args=[app], id="dates_loop", replace_existing=True)
 
 def main():
     app = Application.builder().token(BOT_TOKEN).post_init(on_startup).build()
