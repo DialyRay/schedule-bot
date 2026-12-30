@@ -12,7 +12,7 @@ from telegram.ext import (
 from apscheduler.schedulers.asyncio import AsyncIOScheduler
 from apscheduler.triggers.cron import CronTrigger
 
-BOT_TOKEN = "9297585458:AAEQKFH1AyOnyDoM5r144BP7aaZwpCfHqr0"
+BOT_TOKEN = "9297585458:AAEM8xJXo6AnguLmNAeihQUHxp2RK8J0A3w"
 DATA_FILE = "/data/schedule.json"
 
 logging.basicConfig(level=logging.WARNING)
@@ -21,6 +21,18 @@ scheduler = AsyncIOScheduler(timezone="UTC")
 DAYS_RU = ["Понедельник", "Вторник", "Среда", "Четверг", "Пятница", "Суббота", "Воскресенье"]
 DAYS_SHORT = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
 DAY_MAP = {"пн": 0, "вт": 1, "ср": 2, "чт": 3, "пт": 4, "сб": 5, "вс": 6}
+
+# ---------- Защита от дублей входящих ----------
+SEEN_UPDATES = set()
+SEEN_LIMIT = 2000
+
+def is_duplicate(update_id):
+    if update_id in SEEN_UPDATES:
+        return True
+    SEEN_UPDATES.add(update_id)
+    if len(SEEN_UPDATES) > SEEN_LIMIT:
+        SEEN_UPDATES.clear()
+    return False
 
 # ---------- Часовые пояса ----------
 def parse_tz(s):
@@ -55,6 +67,10 @@ def default_user():
         "today_tasks": [],
         "dates": [],
         "awaiting": None,
+        # защита от повторных действий
+        "last_ask_date": None,
+        "last_reset_date": None,
+        "last_dates_check_date": None,
     }
 
 def load_data():
@@ -80,7 +96,10 @@ def get_user(chat_id):
     if uid not in data["users"]:
         data["users"][uid] = default_user()
         save_data(data)
-    return data["users"][uid]
+    u = data["users"][uid]
+    for k, v in default_user().items():
+        u.setdefault(k, v)
+    return u
 
 def save_user(chat_id, user):
     data = load_data()
@@ -146,7 +165,7 @@ def inline_days(prefix):
             InlineKeyboardButton("Завтра", callback_data=f"{prefix}:tomorrow")]
     return InlineKeyboardMarkup([row1, row2, row3])
 
-# ---------- Отправка с ретраями ----------
+# ---------- Отправка ----------
 async def send_user(app, chat_id, text, **kwargs):
     for attempt in range(3):
         try:
@@ -193,7 +212,6 @@ def schedule_everyday_utc(app, chat_id, days, time_local, title, tz_off):
         id=f"ev_{chat_id}_{dow}_{time_local}_now", replace_existing=True
     )
 
-# ---------- Планирование сегодняшних дел ----------
 def plan_today_tasks(app, chat_id, user, tasks):
     now = user_now(user)
     tz = user.get("tz", 0) or 0
@@ -206,39 +224,53 @@ def plan_today_tasks(app, chat_id, user, tasks):
         except Exception as e:
             logging.warning(f"plan_today_tasks: {e}")
 
-# ---------- Циклы по локальному времени ----------
+# ---------- Циклы (без дублей) ----------
 async def morning_ask_loop(app):
     data = load_data()
+    changed = False
     for uid, user in data["users"].items():
         if not user.get("tz"):
             continue
         now = user_now(user)
-        if now.hour == 8 and now.minute < 5:
+        today_str = now.strftime("%Y-%m-%d")
+        if now.hour == 8 and now.minute < 5 and user.get("last_ask_date") != today_str:
             user["awaiting"] = "morning_tasks"
-            save_user(uid, user)
+            user["last_ask_date"] = today_str
+            data["users"][uid] = user
+            changed = True
             await send_user(app, uid,
                 "☀️ Доброе утро! Не хочешь составить расписание на день?\n\n"
                 "Напиши дела в формате:\n14:00 Встреча\n16:30 Домашка\n"
                 "по одному в строке.\n\nИли /skip — пропустить."
             )
+    if changed:
+        save_data(data)
 
 async def midnight_reset_loop(app):
     data = load_data()
+    changed = False
     for uid, user in data["users"].items():
         if not user.get("tz"):
             continue
         now = user_now(user)
-        if now.hour == 0 and now.minute < 5:
+        today_str = now.strftime("%Y-%m-%d")
+        if now.hour == 0 and now.minute < 5 and user.get("last_reset_date") != today_str:
             user["today_tasks"] = []
-            save_user(uid, user)
+            user["last_reset_date"] = today_str
+            data["users"][uid] = user
+            changed = True
+    if changed:
+        save_data(data)
 
 async def dates_check_loop(app):
     data = load_data()
+    changed = False
     for uid, user in data["users"].items():
         if not user.get("tz"):
             continue
         now = user_now(user)
-        if now.hour == 0 and now.minute < 5:
+        today_str = now.strftime("%Y-%m-%d")
+        if now.hour == 0 and now.minute < 5 and user.get("last_dates_check_date") != today_str:
             today = now.date()
             for it in user.get("dates", []):
                 try:
@@ -256,8 +288,13 @@ async def dates_check_loop(app):
                     else:
                         text = f"Через {diff} дней: {it['title']} ({it['day']:02d}.{it['month']:02d}) — не забудь!"
                     await send_user(app, uid, text)
+            user["last_dates_check_date"] = today_str
+            data["users"][uid] = user
+            changed = True
+    if changed:
+        save_data(data)
 
-# ---------- Проверка пересечений ----------
+# ---------- Пересечения ----------
 def check_overlap(lessons, start, end):
     for l in lessons:
         if not (end <= l["start"] or start >= l["end"]):
@@ -371,6 +408,8 @@ def build_lesson_text(user):
 
 # ---------- Команды ----------
 async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     chat_id = update.effective_chat.id
     user = get_user(chat_id)
     if not user.get("tz"):
@@ -379,15 +418,19 @@ async def start(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(
             "👋 Привет! Я помогу с расписанием, напоминаниями и важными датами.\n\n"
             "🌍 Для начала укажи свой часовой пояс.\n"
-            "Например: UTC+3 или МСК (для Москвы), UTC+5, UTC-2."
+            "Например: UTC+3 или МСК (для Москвы), UTC+5, UTC-2.\n\n"
+            "⚠️ Важно: я не рассылаю рекламу. Если вам пишут другие боты с рекламой — это не я."
         )
         return
     await update.message.reply_text(
-        "👋 Привет! Выбери раздел в меню ниже 👇",
+        "👋 Привет! Выбери раздел в меню ниже 👇\n\n"
+        "⚠️ Важно: я не рассылаю рекламу. Если вам пишут другие боты с рекламой — это не я.",
         reply_markup=main_menu()
     )
 
 async def cmd_study(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     chat_id = update.effective_chat.id
     user = get_user(chat_id)
     text = update.message.text.strip()
@@ -427,6 +470,8 @@ async def cmd_study(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ {DAYS_RU[day]} {st}–{et} — {title}")
 
 async def cmd_study_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     chat_id = update.effective_chat.id
     user = get_user(chat_id)
     lines = ["📚 Учебное расписание:\n"]
@@ -443,6 +488,8 @@ async def cmd_study_view(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines))
 
 async def cmd_clear_study(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     text = update.message.text.strip()
     chat_id = update.effective_chat.id
     user = get_user(chat_id)
@@ -466,6 +513,8 @@ async def cmd_clear_study(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"🗑 {DAYS_RU[idx]} — уроки очищены.")
 
 async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     text = update.message.text.strip()
     chat_id = update.effective_chat.id
     user = get_user(chat_id)
@@ -491,22 +540,32 @@ async def cmd_clear(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"🗑 {DAYS_RU[idx]} — дела/напоминания очищены.")
 
 async def cmd_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     user = get_user(update.effective_chat.id)
     await update.message.reply_text(build_today_text(user))
 
 async def cmd_tomorrow(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     user = get_user(update.effective_chat.id)
     await update.message.reply_text(build_tomorrow_text(user))
 
 async def cmd_week(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     user = get_user(update.effective_chat.id)
     await update.message.reply_text(build_week_text(user))
 
 async def cmd_lesson(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     user = get_user(update.effective_chat.id)
     await update.message.reply_text(build_lesson_text(user))
 
 async def cmd_remind(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     text = update.message.text.strip()
     chat_id = update.effective_chat.id
     user = get_user(chat_id)
@@ -554,25 +613,9 @@ async def cmd_remind(update: Update, context: ContextTypes.DEFAULT_TYPE):
     schedule_once_utc(context.application, chat_id, utc_dt, title)
     await update.message.reply_text(f"✅ Напомню {local_dt.strftime('%d.%m.%Y %H:%M')} — {title}")
 
-async def cmd_remind_today(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    text = update.message.text.strip()
-    chat_id = update.effective_chat.id
-    user = get_user(chat_id)
-    args = text.split(maxsplit=2)
-    if len(args) < 3:
-        await update.message.reply_text("Формат: /remind_today 13:00 репетитор")
-        return
-    _, time_s, title = args
-    hm = parse_time_hm(time_s)
-    if not hm:
-        await update.message.reply_text("Неверное время. Формат: 13:00")
-        return
-    user.setdefault("today_tasks", []).append({"time": hm, "title": title})
-    save_user(chat_id, user)
-    plan_today_tasks(context.application, chat_id, user, [{"time": hm, "title": title}])
-    await update.message.reply_text(f"✅ Записал на сегодня: {hm} — {title}")
-
 async def cmd_everyday(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     text = update.message.text.strip()
     chat_id = update.effective_chat.id
     user = get_user(chat_id)
@@ -607,6 +650,8 @@ async def cmd_everyday(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ Постоянно: {ds} {hm} — {title}")
 
 async def cmd_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     text = update.message.text.strip()
     chat_id = update.effective_chat.id
     user = get_user(chat_id)
@@ -646,6 +691,8 @@ async def cmd_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(f"✅ Добавлено: {dm[0]:02d}.{dm[1]:02d} — {title}")
 
 async def cmd_date_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     chat_id = update.effective_chat.id
     user = get_user(chat_id)
     items = sorted(user.get("dates", []), key=lambda x: (x["month"], x["day"]))
@@ -658,6 +705,8 @@ async def cmd_date_all(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("\n".join(lines))
 
 async def cmd_delete_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     text = update.message.text.strip()
     chat_id = update.effective_chat.id
     user = get_user(chat_id)
@@ -684,14 +733,18 @@ async def cmd_delete_date(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                     reply_markup=InlineKeyboardMarkup(kb))
 
 async def cmd_skip(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     chat_id = update.effective_chat.id
     user = get_user(chat_id)
     user["awaiting"] = None
     save_user(chat_id, user)
     await update.message.reply_text("Ок, пропустил.")
 
-# ---------- Ввод одной строкой ----------
+# ---------- Ввод ----------
 async def handle_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     chat_id = update.effective_chat.id
     user = get_user(chat_id)
     text = update.message.text.strip()
@@ -809,23 +862,6 @@ async def handle_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text(f"✅ Напомню {local_dt.strftime('%d.%m.%Y %H:%M')} — {title}")
         return
 
-    if state == "rem_today":
-        args = text.split(maxsplit=1)
-        if len(args) < 2:
-            await update.message.reply_text("Формат: 13:00 репетитор")
-            return
-        time_s, title = args
-        hm = parse_time_hm(time_s)
-        if not hm:
-            await update.message.reply_text("Неверное время. Формат: 13:00")
-            return
-        user.setdefault("today_tasks", []).append({"time": hm, "title": title})
-        user["awaiting"] = None
-        save_user(chat_id, user)
-        plan_today_tasks(context.application, chat_id, user, [{"time": hm, "title": title}])
-        await update.message.reply_text(f"✅ На сегодня: {hm} — {title}")
-        return
-
     if state == "rem_every":
         args = text.split(maxsplit=2)
         if len(args) < 3:
@@ -906,6 +942,8 @@ async def handle_input(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
 # ---------- Кнопки ----------
 async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     text = update.message.text.strip()
     chat_id = update.effective_chat.id
     user = get_user(chat_id)
@@ -934,7 +972,6 @@ async def on_button(update: Update, context: ContextTypes.DEFAULT_TYPE):
     if text == "⏰ Напоминания":
         kb = InlineKeyboardMarkup([
             [InlineKeyboardButton("➕ Разовое на дату", callback_data="rem:once")],
-            [InlineKeyboardButton("➕ На сегодня", callback_data="rem:today")],
             [InlineKeyboardButton("➕ Постоянное", callback_data="rem:every")],
             [InlineKeyboardButton("📋 Список", callback_data="rem:list")],
             [InlineKeyboardButton("⬅️ Назад", callback_data="back")]
@@ -990,13 +1027,6 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(
             "⏰ Введите дату, время и текст напоминания.\n"
             "Например: 23.12 13:00 репетитор"
-        ); return
-
-    if data == "rem:today":
-        user["awaiting"] = "rem_today"; save_user(chat_id, user)
-        await query.edit_message_text(
-            "⏰ Введите время и текст напоминания.\n"
-            "Например: 13:00 репетитор"
         ); return
 
     if data == "rem:every":
@@ -1078,6 +1108,8 @@ async def on_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(f"🗑 {DAYS_RU[day]} — уроки очищены."); return
 
 async def on_text(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if is_duplicate(update.update_id):
+        return
     text = update.message.text.strip()
     if text in ("🔔 Сейчас", "📅 Расписание", "📚 Учёба", "⏰ Напоминания", "🎂 Даты"):
         await on_button(update, context); return
@@ -1130,7 +1162,6 @@ def main():
     app.add_handler(CommandHandler("week", cmd_week))
     app.add_handler(CommandHandler("lesson", cmd_lesson))
     app.add_handler(CommandHandler("remind", cmd_remind))
-    app.add_handler(CommandHandler("remind_today", cmd_remind_today))
     app.add_handler(CommandHandler("everyday", cmd_everyday))
     app.add_handler(CommandHandler("date", cmd_date))
     app.add_handler(CommandHandler("date_all", cmd_date_all))
